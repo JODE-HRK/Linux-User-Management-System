@@ -3,10 +3,14 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/JODE-HRK/Linux-User-Management-System/main/install.sh | sudo bash
 #   curl -fsSL .../install.sh | sudo bash -s -- --service       # also start it at boot (systemd)
-#
+#   curl -fsSL .../install.sh | sudo bash -s -- --service --public --address 203.0.113.7
+#                                                               # ...reachable from other computers over HTTPS
 # Options:
 #   --prefix DIR     where to put the command (default: /usr/local/bin as root, ~/.local/bin otherwise)
 #   --service        run it as a systemd service that starts at boot (needs root)
+#   --public         with --service: reachable from other computers over HTTPS (self-signed certificate)
+#   --address IP     with --public: the server's public IP or name, for the link (cloud servers)
+#   --allow-ip IPs   with --public: only these addresses/networks may connect, e.g. 198.51.100.7,10.0.0.0/8
 #   --port N         port for the service (default 8787)
 #   --uninstall      remove the command and the service (the audit log is kept)
 set -euo pipefail
@@ -14,17 +18,21 @@ set -euo pipefail
 RAW="https://raw.githubusercontent.com/JODE-HRK/Linux-User-Management-System/main/usermgr"
 UNIT=/etc/systemd/system/usermgr.service
 CONF=/etc/usermgr
-prefix=""; service=0; uninstall=0; port=8787
+prefix=""; service=0; uninstall=0; port=8787; public=0; extra=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix) prefix="$2"; shift 2 ;;
     --prefix=*) prefix="${1#*=}"; shift ;;
     --service) service=1; shift ;;
+    --public) public=1; shift ;;
+    --address|--allow-ip)
+      [[ "${2:-}" =~ ^[A-Za-z0-9.:/,-]+$ ]] || { echo "$1 needs a value like 203.0.113.7" >&2; exit 2; }
+      extra="$extra $1 $2"; shift 2 ;;
     --port) port="$2"; shift 2 ;;
     --port=*) port="${1#*=}"; shift ;;
     --uninstall) uninstall=1; shift ;;
-    -h|--help) sed -n '2,13p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -80,6 +88,7 @@ command -v systemctl >/dev/null && [ -d /run/systemd/system ] || { echo "--servi
 protect=""
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then protect=" --protect $SUDO_USER"; fi
 install -d -m 700 "$CONF"
+rm -f "$CONF/server.json"
 [ -s "$CONF/token" ] || { python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$CONF/token"; chmod 600 "$CONF/token"; }
 cat > "$UNIT" <<EOF
 [Unit]
@@ -88,7 +97,7 @@ Documentation=https://github.com/JODE-HRK/Linux-User-Management-System
 After=network.target
 
 [Service]
-ExecStart=$prefix/usermgr serve --port $port --token-file $CONF/token$protect
+ExecStart=$prefix/usermgr serve --port $port --token-file $CONF/token$protect$( [ $public = 1 ] && echo " --public")$extra
 Restart=on-failure
 
 [Install]
@@ -97,15 +106,23 @@ EOF
 systemctl daemon-reload
 systemctl enable usermgr.service >/dev/null 2>&1
 systemctl restart usermgr.service
-sleep 1
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$CONF/server.json" ] && break; sleep 0.5; done
 if systemctl is-active --quiet usermgr.service; then
   echo
   echo "usermgr is running as a service and starts at boot. Open (keep this link private):"
   echo
-  echo "  http://127.0.0.1:$port/#t=$(cat "$CONF/token")"
+  "$prefix/usermgr" url | sed 's/^/  /'
   echo
-  echo "From your computer, tunnel first:  ssh -L $port:127.0.0.1:$port ${SUDO_USER:-you}@$(hostname)"
-  echo "Show the link again:  sudo usermgr url$( [ "$port" = 8787 ] || echo " --port $port")"
+  if [ $public = 1 ]; then
+    echo "The certificate is self-made: the browser warns once. Click Advanced, then Proceed."
+    [[ "$extra" == *--address* ]] || echo "On a cloud server, use its public IP in the link (or re-run with --address PUBLIC-IP)."
+    echo "Allow TCP port $port in the firewall; on a cloud server also in the provider's web console (firewall / security group)."
+    [[ "$extra" == *--allow-ip* ]] || echo "Tip: re-run with --allow-ip YOUR.IP so only you can reach the page."
+  else
+    echo "From your computer, tunnel first:  ssh -L $port:127.0.0.1:$port ${SUDO_USER:-you}@$(hostname)"
+    echo "(or re-run with --public to open it directly over HTTPS)"
+  fi
+  echo "Show the link again:  sudo usermgr url"
   echo "New key (old links stop working):  sudo rm $CONF/token && sudo systemctl restart usermgr"
   [ -n "$protect" ] && echo "Your account ($SUDO_USER) is protected: the page can't lock or delete it."
 else

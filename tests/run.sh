@@ -50,6 +50,32 @@ has "health check" '"findings"' "$HJ" "$U/api/checks" "$TK"
 has "view-only mode refuses changes" "403" "$HJ" "$U/api/op" "$TK" '{"op":"create","name":"nobody2"}'
 kill %% 2>/dev/null
 
+echo "HTTPS for other computers (--public)"
+if command -v openssl >/dev/null; then
+  export USERMGR_CONFIG="$T/conf"
+  "$UM_BIN" --public --read-only --port 0 --port-file "$T/pport" --token-file "$T/conf/token" --address 203.0.113.7 >"$T/pout" 2>&1 &
+  wait_file "$T/pport"
+  U="https://127.0.0.1:$(cat "$T/pport")"; TK="$(cat "$T/conf/token")"
+  check "creates a certificate and a private key" bash -c "[ -s '$T/conf/cert.pem' ] && [ \"\$(stat -c %a '$T/conf/key.pem')\" = 600 ]"
+  has "certificate includes the public address" "203.0.113.7" openssl x509 -in "$T/conf/cert.pem" -noout -text
+  has "prints the link with the public address" "https://203.0.113.7:" cat "$T/pout"
+  has "serves the page over HTTPS" "200" "$HJ" "$U/"
+  has "API works over HTTPS with the key" '"users"' "$HJ" "$U/api/state" "$TK"
+  has "API still needs the key" "401" "$HJ" "$U/api/state"
+  has "plain http:// is redirected to https://" "Location: https://" curl -s -i --max-time 5 "http://127.0.0.1:$(cat "$T/pport")/"
+  check "a silent client doesn't block others" bash -c "exec 3<>/dev/tcp/127.0.0.1/$(cat "$T/pport"); timeout 5 '$HJ' '$U/' | grep -q 200"
+  has "url prints the HTTPS link" "https://203.0.113.7:" "$UM_BIN" url --token-file "$T/conf/token"
+  kill %% 2>/dev/null
+  "$UM_BIN" --public --read-only --port 0 --port-file "$T/aport" --allow-ip 198.51.100.0/24 >/dev/null 2>&1 &
+  wait_file "$T/aport"
+  check "--allow-ip turns other addresses away" bash -c "! '$HJ' 'https://127.0.0.1:$(cat "$T/aport")/' 2>/dev/null | grep -q 200"
+  kill %% 2>/dev/null
+  check "refuses plain HTTP with --public" bash -c "! '$UM_BIN' --public --allow-http --port 0 2>/dev/null"
+  unset USERMGR_CONFIG
+else
+  echo "  - skipped (openssl not installed)"
+fi
+
 echo "installer"
 check "installs into a folder" bash "$ROOT/install.sh" --prefix "$T/bin"
 has "installed copy runs" "usermgr 1." "$T/bin/usermgr" --version

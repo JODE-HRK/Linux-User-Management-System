@@ -14,11 +14,13 @@ import grp
 import hashlib
 import hmac
 import http.server
+import ipaddress
 import json
 import os
 import pwd
 import re
 import secrets
+import shutil
 import socket
 import ssl
 import stat
@@ -29,7 +31,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 HOME_PAGE = "https://github.com/JODE-HRK/Linux-User-Management-System"
 
 os.environ["PATH"] = os.environ.get("PATH", "/usr/bin:/bin") + ":/usr/sbin:/sbin:/usr/bin:/bin"
@@ -1042,6 +1044,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "usermgr"
     sys_version = ""
     token = ""
+    timeout = 60  # drop idle connections
 
     def log_message(self, fmt, *args):
         pass
@@ -1138,14 +1141,121 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(400, {"error": str(e)})
 
 
+def config_dir():
+    if os.environ.get("USERMGR_CONFIG"):
+        return os.environ["USERMGR_CONFIG"]
+    if os.geteuid() == 0:
+        return "/etc/usermgr"
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "usermgr")
+
+
+def local_ips():
+    """This machine's IPv4 addresses, without loopback."""
+    ips = []
+    try:
+        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=3).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        out = []
+    for ip in out:
+        if "." in ip and not ip.startswith("127.") and ip not in ips:
+            ips.append(ip)
+    if not ips:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+                sk.connect(("10.255.255.255", 1))  # sends nothing; just picks the main interface
+                ips.append(sk.getsockname()[0])
+        except OSError:
+            pass
+    return ips
+
+
+def make_cert(folder, addresses):
+    """Reuse folder/cert.pem + key.pem, or create a self-signed certificate valid for these addresses."""
+    cert, key = os.path.join(folder, "cert.pem"), os.path.join(folder, "key.pem")
+    if os.path.exists(cert) and os.path.exists(key):
+        return cert, key, False
+    if not shutil.which("openssl"):
+        sys.exit("--public needs the openssl command to create a certificate. Install openssl, or give --cert and --key.")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    names = ["DNS:localhost", "IP:127.0.0.1"] + [("IP:" if re.match(r"^[\d.]+$|:", a) else "DNS:") + a
+                                                 for a in dict.fromkeys([socket.gethostname()] + addresses)]
+    base = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "825", "-keyout", key, "-out", cert,
+            "-subj", "/CN=usermgr"]
+    r = subprocess.run(base + ["-addext", "subjectAltName=" + ",".join(names)], capture_output=True, text=True)
+    if r.returncode:  # OpenSSL older than 1.1.1 has no -addext
+        r = subprocess.run(base, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("Couldn't create a certificate: " + (r.stderr.strip().splitlines() or ["openssl failed"])[-1])
+    os.chmod(key, 0o600)
+    return cert, key, True
+
+
+def firewall_hint(port):
+    def active(unit):
+        try:
+            return subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=5).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    if active("ufw"):
+        return f"sudo ufw allow {port}/tcp"
+    if active("firewalld"):
+        return f"sudo firewall-cmd --permanent --add-port={port}/tcp && sudo firewall-cmd --reload"
+    return None
+
+
+def links(scheme, port, token, host, addresses):
+    if host in ("0.0.0.0", "::"):
+        hosts = list(dict.fromkeys(addresses + local_ips())) or [socket.gethostname()]
+    else:
+        hosts = ["127.0.0.1" if host == "localhost" else host]
+    return [f"{scheme}://{f'[{h}]' if ':' in h else h}:{port}/#t={token}" for h in hosts]
+
+
+def redirect_plain_http(sock):
+    """Someone typed http:// on the HTTPS port: send them to https:// (the browser keeps the #t= key)."""
+    data = b""
+    while b"\r\n\r\n" not in data and len(data) < 8192:
+        chunk = sock.recv(4096)
+        if not chunk:
+            return
+        data += chunk
+    lines = data.split(b"\r\n")
+    parts = lines[0].split(b" ")
+    path = parts[1].decode("latin-1") if len(parts) > 1 else "/"
+    host = next((x.split(b":", 1)[1].strip().decode("latin-1") for x in lines[1:] if x.lower().startswith(b"host:")), "")
+    if not re.match(r"^[A-Za-z0-9.\-\[\]:]{1,255}$", host) or not re.match(r"^/[\x21-\x7e]*$", path):
+        sock.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        return
+    body = b"This page needs https://\n"
+    sock.sendall(f"HTTP/1.1 301 Moved Permanently\r\nLocation: https://{host}{path}\r\nConnection: close\r\n"
+                 f"Content-Type: text/plain\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+
+
 def serve(args):
-    loopback = args.host in ("127.0.0.1", "localhost", "::1") or args.host.startswith("127.")
+    if args.public and args.allow_http and not args.cert:
+        sys.exit("--public always uses HTTPS; leave out --allow-http.")
+    host = args.host or ("0.0.0.0" if args.public else "127.0.0.1")
+    loopback = host in ("127.0.0.1", "localhost", "::1") or host.startswith("127.")
+    addresses = [a.strip() for a in ",".join(args.address or []).split(",") if a.strip()]
+    for a in addresses:
+        if not re.match(r"^[A-Za-z0-9.\-:]{1,253}$", a):
+            sys.exit(f"--address {a!r} doesn't look like an IP address or host name")
+    allow = []
+    for a in ",".join(args.allow_ip or []).split(","):
+        if a.strip():
+            try:
+                allow.append(ipaddress.ip_network(a.strip(), strict=False))
+            except ValueError:
+                sys.exit(f"--allow-ip {a.strip()!r} isn't an IP address or network like 203.0.113.7 or 10.0.0.0/8")
+    made = False
+    if args.public and not args.cert:
+        args.cert, args.key, made = make_cert(config_dir(), addresses + local_ips())
     if not loopback and not args.cert and not args.allow_http:
         sys.exit("Refusing to serve the admin page over plain HTTP on a network address: passwords would cross the network\n"
-                 "unencrypted. Instead, keep the default (127.0.0.1) and use an SSH tunnel from your computer:\n"
-                 f"  ssh -L {args.port or 8787}:127.0.0.1:{args.port or 8787} you@this-server\n"
-                 "or give --cert/--key for HTTPS, or --allow-http if this network is trusted.")
-    CFG.update(loopback=loopback, host=args.host, allow_system=args.allow_system,
+                 "unencrypted. Use --public to serve HTTPS (a certificate is created for you), or keep the default\n"
+                 "(127.0.0.1) and use an SSH tunnel from your computer:\n"
+                 f"  ssh -L {args.port or 8787}:127.0.0.1:{args.port or 8787} you@this-server")
+    CFG.update(loopback=loopback, host=host, allow_system=args.allow_system, allow=allow,
                operator=args.protect or os.environ.get("SUDO_USER") or None,
                actor=os.environ.get("SUDO_USER") or pwd.getpwuid(os.geteuid()).pw_name)
     if os.geteuid() != 0:
@@ -1162,41 +1272,95 @@ def serve(args):
             pass
         if not token:
             token = secrets.token_urlsafe(24)
+            os.makedirs(os.path.dirname(os.path.abspath(args.token_file)), mode=0o700, exist_ok=True)
             fd = os.open(args.token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as f:
                 f.write(token + "\n")
     Handler.token = token or secrets.token_urlsafe(24)
 
+    ctx = None
+    if args.cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            ctx.load_cert_chain(args.cert, args.key)
+        except (OSError, ssl.SSLError) as e:
+            sys.exit(f"Can't load the certificate {args.cert} / key {args.key}: {e}")
+
     class Server(http.server.ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
-        address_family = socket.AF_INET6 if ":" in args.host else socket.AF_INET
+        address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+        def verify_request(self, request, client_address):
+            if allow and not any(ipaddress.ip_address(client_address[0].split("%")[0]) in n for n in allow):
+                return False  # not on the --allow-ip list: drop the connection
+            return True
+
+        def finish_request(self, request, client_address):
+            # TLS handshake here, in the connection's own thread, so a slow or silent client can't block the others
+            if ctx is None:
+                return super().finish_request(request, client_address)
+            request.settimeout(20)
+            try:
+                first = request.recv(1, socket.MSG_PEEK)
+                if first and first != b"\x16":  # not TLS: plain http:// was typed
+                    return redirect_plain_http(request)
+                tls = ctx.wrap_socket(request, server_side=True)
+            except (OSError, ValueError):
+                return
+            try:
+                self.RequestHandlerClass(tls, client_address, self)
+            finally:
+                try:
+                    tls.close()
+                except OSError:
+                    pass
 
     try:
-        httpd = Server((args.host, args.port), Handler)
+        httpd = Server((host, args.port), Handler)
     except OSError as e:
-        sys.exit(f"Can't listen on {args.host}:{args.port}: {e.strerror}. "
+        sys.exit(f"Can't listen on {host}:{args.port}: {e.strerror}. "
                  f"Try another port with --port, or see what's using it: sudo ss -ltnp 'sport = :{args.port}'")
-    scheme = "http"
-    if args.cert:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(args.cert, args.key)
-        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
-        scheme = "https"
+    scheme = "https" if ctx else "http"
     port = httpd.server_address[1]
-    shown = "127.0.0.1" if args.host == "localhost" else (f"[{args.host}]" if ":" in args.host else args.host)
-    if args.host in ("0.0.0.0", "::"):
-        shown = socket.gethostname()
-    url = f"{scheme}://{shown}:{port}/#t={Handler.token}"
-    print(c("usermgr", 1) + f" is running{' (view only)' if CFG['readonly'] else ''}. Open this link (it contains the key, keep it private):\n")
-    print("  " + c(url, 36) + "\n")
+    urls = links(scheme, port, Handler.token, host, addresses)
+    if args.token_file:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(args.token_file)), "server.json"), "w") as f:
+                json.dump({"scheme": scheme, "port": port, "host": host, "addresses": addresses}, f)
+        except OSError:
+            pass
+    print(c("usermgr", 1) + f" is running{' (view only)' if CFG['readonly'] else ''}. "
+          f"Open {'one of these links' if len(urls) > 1 else 'this link'} (it contains the key, keep it private):\n")
+    for u in urls:
+        print("  " + c(u, 36))
+    print()
     if loopback:
         print(f"On another computer? Make a tunnel first, then open the same link there:\n"
-              f"  ssh -L {port}:127.0.0.1:{port} {os.environ.get('SUDO_USER') or 'you'}@{socket.gethostname()}\n")
+              f"  ssh -L {port}:127.0.0.1:{port} {os.environ.get('SUDO_USER') or 'you'}@{socket.gethostname()}\n"
+              f"Or restart with --public to open it directly over HTTPS.\n")
+    else:
+        if made:
+            print(f"Created a certificate in {os.path.dirname(args.cert)}.")
+        if args.public or made:
+            print("The certificate is self-made, so the browser warns once (\"not private\"): click Advanced, then Proceed.")
+        if not addresses:
+            print(f"On a cloud server, use its public IP instead: {scheme}://PUBLIC-IP:{port}/#t={Handler.token}\n"
+                  "(or start with --address PUBLIC-IP to have it listed here).")
+        hint = firewall_hint(port)
+        if hint:
+            print(f"Open TCP port {port} in this server's firewall: {hint}")
+        print(f"On a cloud server, also allow TCP port {port} in the provider's firewall / security group (web console).")
+        if allow:
+            print("Only these addresses may connect: " + ", ".join(map(str, allow)))
+        else:
+            print("Tip: --allow-ip YOUR.IP limits who can even reach the page.")
+        print()
     print(f"Changes are logged to {LOG_FILE}. Press Ctrl+C to stop.\n", flush=True)
     if args.open:
         import webbrowser
-        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+        threading.Thread(target=webbrowser.open, args=(urls[0],), daemon=True).start()
     if args.port_file:
         with open(args.port_file, "w") as f:
             f.write(str(port))
@@ -1264,6 +1428,8 @@ def main(argv=None):
   sudo usermgr --port 9000 --open
   usermgr list                    people on this machine (add --all for system accounts)
   sudo usermgr check              find risky accounts (exit code 1 if anything needs attention)
+  sudo usermgr --public --address 203.0.113.7
+                                  open it to other computers over HTTPS (self-signed certificate)
   sudo usermgr url                print the link when it runs as a service
 
 from your laptop, tunnel to the server first, then open the printed link:
@@ -1272,7 +1438,13 @@ from your laptop, tunnel to the server first, then open the printed link:
     sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("serve", help="start the web page (the default)")
     s.add_argument("--port", type=int, default=8787, help="port (default 8787; 0 = any free port)")
-    s.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1: only this machine)")
+    s.add_argument("--public", action="store_true", help="reachable from other computers over HTTPS: listens on all "
+                   "addresses and creates a self-signed certificate if you give none")
+    s.add_argument("--address", action="append", metavar="IP", help="this server's public IP or host name, for the links "
+                   "and the certificate (useful on cloud servers); may repeat")
+    s.add_argument("--allow-ip", action="append", metavar="IP[/NET]", help="only these addresses may connect "
+                   "(e.g. your office IP); may repeat or use commas")
+    s.add_argument("--host", help="address to listen on (default 127.0.0.1: only this machine; 0.0.0.0 with --public)")
     s.add_argument("--open", action="store_true", help="open the page in a browser")
     s.add_argument("--read-only", action="store_true", help="view only, no changes")
     s.add_argument("--allow-system", action="store_true", help="also allow changing system accounts (UID < %d)" % DEFS["UID_MIN"])
@@ -1289,19 +1461,26 @@ from your laptop, tunnel to the server first, then open the printed link:
     ck = sub.add_parser("check", help="health check: risky or forgotten accounts")
     ck.add_argument("--json", action="store_true")
     ur = sub.add_parser("url", help="print the link of the running service (reads the key file)")
-    ur.add_argument("--token-file", default="/etc/usermgr/token")
-    ur.add_argument("--port", type=int, default=8787)
+    ur.add_argument("--token-file", help="default: /etc/usermgr/token (as root)")
     args = p.parse_args(argv)
     if args.cmd in ("list", "ls"):
         return cmd_list(args)
     if args.cmd == "check":
         return cmd_check(args)
     if args.cmd == "url":
+        tf = args.token_file or os.path.join(config_dir(), "token")
         try:
-            with open(args.token_file) as f:
-                print(f"http://127.0.0.1:{args.port}/#t={f.read().strip()}")
+            with open(tf) as f:
+                token = f.read().strip()
         except OSError as e:
-            sys.exit(f"Can't read {args.token_file}: {e.strerror}. (Run with sudo? Installed as a service?)")
+            sys.exit(f"Can't read {tf}: {e.strerror}. (Run with sudo? Is usermgr installed as a service?)")
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(tf)), "server.json")) as f:
+                info = json.load(f)
+        except (OSError, ValueError):
+            info = {"scheme": "http", "port": 8787, "host": "127.0.0.1", "addresses": []}
+        for u in links(info["scheme"], info["port"], token, info["host"], info.get("addresses") or []):
+            print(u)
         return 0
     if args.cert and not args.key:
         p.error("--cert needs --key")

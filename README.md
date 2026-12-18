@@ -17,16 +17,33 @@ sudo usermgr
 
 It prints a link like `http://127.0.0.1:8787/#t=…`; open it. The part after `#t=` is a secret key, so keep the link private.
 
-**Working from your laptop?** Make an SSH tunnel first, then open the same link on your laptop:
+By default the page only accepts connections from the server itself. To use it from your own computer, pick one of these:
+
+**A. Open it to other computers over HTTPS.** This is the simplest option:
+
+```bash
+sudo usermgr --public --address 203.0.113.7      # your server's public IP
+```
+
+It prints `https://203.0.113.7:8787/#t=…`, which you open on any computer.
+- It makes its own encryption certificate, so the browser warns once ("not private"). Click **Advanced → Proceed**.
+- On a cloud server (Tencent, Alibaba, AWS, …), also allow **TCP port 8787** in the provider's web console, under Firewall or Security group.
+- Add `--allow-ip YOUR.IP` so that only your own computer or network can reach the page.
+
+**B. Use an SSH tunnel.** Nothing is exposed to the internet. On your laptop, run:
 
 ```bash
 ssh -L 8787:127.0.0.1:8787 you@your-server
 ```
 
+then open the printed `http://127.0.0.1:8787/#t=…` link on your laptop.
+
 **Want it always on?** Install it as a service that starts at boot:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/JODE-HRK/Linux-User-Management-System/main/install.sh | sudo bash -s -- --service
+# or, reachable from other computers over HTTPS:
+curl -fsSL https://raw.githubusercontent.com/JODE-HRK/Linux-User-Management-System/main/install.sh | sudo bash -s -- --service --public --address 203.0.113.7
 sudo usermgr url          # shows the link again at any time
 ```
 
@@ -64,30 +81,34 @@ usermgr --help
 
 Root access through a web page deserves care, so the defaults are strict:
 
-- **It listens only on this machine** (`127.0.0.1`). Reach it with an SSH tunnel, so the connection is encrypted and needs your SSH login.
+- **It listens only on this machine** (`127.0.0.1`) unless you ask for `--public`. Plain HTTP on the network is refused: `--public` always uses HTTPS (TLS 1.2+), and visitors who type `http://` are redirected.
+- **`--allow-ip`** limits which addresses can connect at all. Use it when the page is public.
 - **Every request needs the secret key** from the link. The key is never stored in the page address after loading, and it changes every time `usermgr` starts, unless it runs as a service or with `--token-file`.
 - **It won't hand out root.** It never changes `root` or system accounts (UID below 1000), unless started with `--allow-system`.
 - **It won't lock you out.** It refuses to lock, delete or remove admin rights from the account that started it (or the one given with `--protect`).
 - **It runs nothing as root inside a user's home folder.** SSH key files are written as that user, so a planted symlink can't trick it into overwriting system files.
 - **It's hardened against malicious names.** Names and comments users can set themselves (like their full name) are escaped, and a strict Content Security Policy blocks injected scripts.
 - **Without root**, or with `--read-only`, the page is view-only.
-- **HTTP on the network is refused.** Serving on a network address needs HTTPS (`--cert`/`--key`) or an explicit `--allow-http`.
 
 ## Options
 
 ```
 sudo usermgr [serve] [options]
+  --public            reachable from other computers over HTTPS (creates a self-signed certificate)
+  --address IP        your public IP or domain, for the printed link and the certificate
+  --allow-ip IP[/NET] only these addresses may connect (repeat, or separate with commas)
   --port N            port (default 8787; 0 = any free port)
-  --host ADDR         address to listen on (default 127.0.0.1)
+  --host ADDR         address to listen on (default 127.0.0.1, or 0.0.0.0 with --public)
   --open              open the page in a browser
   --read-only         view only
   --allow-system      also allow changing system accounts
   --protect USER      never lock/delete/demote this account (default: whoever ran sudo)
   --token-file FILE   keep the key in a file so the link survives restarts
-  --cert C --key K    serve HTTPS (needed for --host 0.0.0.0, unless --allow-http)
+  --cert C --key K    use your own certificate (e.g. from Let's Encrypt) instead of a self-signed one
 ```
 
 Files it uses:
+- `/etc/usermgr/`: the key (`token`), the self-signed certificate (`cert.pem`, `key.pem`) and the last link settings. When not run as root, this is `~/.config/usermgr/`.
 - `/var/log/usermgr.log`: the history.
 - `/var/lib/usermgr/state.json`: remembers expiry dates while accounts are locked.
 - `/var/backups/usermgr/`: home-folder copies made when deleting.
@@ -100,6 +121,7 @@ You can move them with the `USERMGR_LOG`, `USERMGR_STATE` and `USERMGR_BACKUPS` 
 sudo bash install.sh                    # from a clone; installs to /usr/local/bin
 bash install.sh                         # without sudo: installs to ~/.local/bin (view-only unless run with sudo)
 sudo bash install.sh --service --port 9000
+sudo bash install.sh --service --public --address 203.0.113.7 --allow-ip 198.51.100.0/24
 sudo bash install.sh --uninstall        # removes the command and the service, keeps the log and backups
 ```
 
@@ -107,7 +129,7 @@ sudo bash install.sh --uninstall        # removes the command and the service, k
 
 - Linux with Python 3.8 or newer.
 - The standard `useradd`/`usermod`/`chpasswd`/`gpasswd` tools, which are already installed on Debian, Ubuntu, RHEL, Rocky, Fedora, openSUSE, Arch and others.
-- systemd only for `--service`.
+- systemd only for `--service`; `openssl` only for `--public` (it creates the certificate).
 
 ## Tests
 

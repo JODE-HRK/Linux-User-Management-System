@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tiny HTTP client for the tests: http-json URL [TOKEN] [JSON-BODY] [HOST-HEADER]
 Prints the HTTP status on the first line and the body after it. Exits 0 even on HTTP errors."""
+import ssl
 import sys
 import urllib.error
 import urllib.request
@@ -16,7 +17,8 @@ if body:
 if len(sys.argv) > 4:
     req.add_header("Host", sys.argv[4])
 try:
-    with urllib.request.urlopen(req, timeout=60) as r:
+    ctx = ssl._create_unverified_context()  # the tests use a self-signed certificate
+    with urllib.request.urlopen(req, timeout=60, context=ctx) as r:
         print(r.status)
         print(r.read().decode())
 except urllib.error.HTTPError as e:
