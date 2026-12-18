@@ -47,6 +47,31 @@ curl -fsSL https://raw.githubusercontent.com/JODE-HRK/Linux-User-Management-Syst
 sudo usermgr url          # shows the link again at any time
 ```
 
+## Cloud server or your own machine?
+
+usermgr works the same on any Linux machine: a rented cloud server, a lab server under a desk, a university machine, your own PC or a Raspberry Pi. What differs is the login account and how other computers reach the page.
+
+### `root` and your login account
+
+- **`root`** is the built-in system administrator (UID 0) and exists on every Linux machine. usermgr lists it under **System** and never changes it.
+- **Your login account** is the account you use every day, with admin rights through `sudo`:
+  - on cloud servers, the provider creates it, for example `lighthouse` (Tencent Cloud Lighthouse), `ubuntu` (Ubuntu images) or `ec2-user` (AWS);
+  - on your own machine, it is the account made when Linux was installed (Ubuntu's installer adds it to the `sudo` group).
+
+When you start usermgr with `sudo`, it **protects the account you're logged in as**, so you can't lock or delete yourself from the page. If you log in directly as `root`, add `--protect YOUR-ACCOUNT`.
+
+### Reaching the page from other computers
+
+| Situation | What to do |
+|---|---|
+| **Cloud server** (Tencent, Alibaba, AWS, …) | `sudo usermgr --public --address PUBLIC-IP`, then allow **TCP 8787** in the provider's web console (Firewall / Security group). |
+| **Own machine, same network** (office, lab or home Wi-Fi) | `sudo usermgr --public`. The link uses the machine's local IP, like `https://192.168.1.20:8787/#t=…`, and works from any computer on that network. No `--address` and no web console needed. |
+| **Own machine, from outside** (from home, over the internet) | The machine is usually behind a router, so it has no public address of its own. Best to worst:<br>• connect through your organisation's **VPN** (most universities have one), then use the local-IP link;<br>• use an **SSH tunnel** (option B above), if you can SSH in from outside;<br>• set up **port forwarding** on the router (TCP 8787 to this machine) and run `--address ROUTER-PUBLIC-IP`. This puts the page on the internet, so add `--allow-ip`. |
+
+**Firewall on the machine itself:** if it runs `ufw` (Ubuntu) or `firewalld` (Fedora, RHEL, Rocky), usermgr detects it and prints the command that opens the port, for example `sudo ufw allow 8787/tcp`.
+
+**A good lab setup:** `sudo usermgr --public --allow-ip 192.168.1.0/24`. Anyone on the lab network can open the page with the link, and nobody outside it can even connect.
+
 ## What it does
 
 | | |
