@@ -1,0 +1,127 @@
+# Linux User Management System
+
+A web page for managing the people on a shared Linux server, such as a lab machine, GPU box, class server or small company host. Add people one at a time or in bulk, reset passwords, give or take admin rights, manage SSH keys and groups, lock or delete accounts, and let a health check find risky or forgotten accounts.
+
+It is **one Python file** with no dependencies to install. It doesn't need a database or Docker. It makes every change with the same standard commands a sysadmin would type (`useradd`, `usermod`, `chpasswd`, `gpasswd`).
+
+![The users list](docs/users.png)
+
+*(Screenshots use made-up demo accounts.)*
+
+## Quick start
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/JODE-HRK/Linux-User-Management-System/main/install.sh | sudo bash
+sudo usermgr
+```
+
+It prints a link like `http://127.0.0.1:8787/#t=…`; open it. The part after `#t=` is a secret key, so keep the link private.
+
+**Working from your laptop?** Make an SSH tunnel first, then open the same link on your laptop:
+
+```bash
+ssh -L 8787:127.0.0.1:8787 you@your-server
+```
+
+**Want it always on?** Install it as a service that starts at boot:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/JODE-HRK/Linux-User-Management-System/main/install.sh | sudo bash -s -- --service
+sudo usermgr url          # shows the link again at any time
+```
+
+## What it does
+
+| | |
+|---|---|
+| **Users list** | Search, and filter by people, admins, online, or locked. Shows status, groups, last login and home folder size, and exports to CSV. |
+| **New user** | Suggests a username from the full name. Generates a password that is **shown once** and makes them choose their own at first login. Can also set groups, sudo, an **expiry date** (for students, interns, visitors) and an SSH key. |
+| **Add many** | Paste one person per line (`alice`, `bob, Bob Chen`, `carol, Carol Wu, docker`). Everyone gets a password, and you can download the list as a CSV. |
+| **Per person** | Edit name, shell and expiry date. Turn sudo on or off, add or remove groups, reset the password. Add or remove SSH keys, with fingerprints shown; pasted private keys are refused. Stop their running programs. |
+| **Lock** | Blocks password **and** SSH-key logins but keeps all their files. Can be undone, and unlocking restores their previous expiry date. |
+| **Delete** | Asks you to type the name to confirm. Can save a `.tar.gz` copy of the home folder first. Won't delete a home folder that is shared or owned by someone else, and suggests locking instead. |
+| **Groups** | Create groups and add or remove people. Warns before adding someone to groups that amount to root access (`docker`, `lxd`, `libvirt`, `disk`, …). |
+| **Health check** | Flags extra root (UID 0) accounts, empty passwords, accounts unused for 90+ days, locked accounts with programs still running, home folders anyone can write to, `.ssh` permissions that break key login, sudo rules or group entries for people who no longer exist, and home folders left behind by deleted users. |
+| **History** | Every change, with who, when, from where and the result, kept in `/var/log/usermgr.log`. Passwords are never logged. |
+
+Light and dark themes follow your system, and the page works on a phone.
+
+<table>
+<tr><td><img src="docs/user.png" alt="One person's page"></td><td><img src="docs/add-many.png" alt="Adding many people at once"></td></tr>
+<tr><td><img src="docs/health.png" alt="Health check"></td><td><img src="docs/users-dark.png" alt="Dark theme"></td></tr>
+</table>
+
+## From the terminal
+
+```bash
+usermgr list               # people: admin, status, last login, groups   (--all adds system accounts, --json)
+sudo usermgr check         # the health check; exit code 1 if something needs attention (good for cron)
+sudo usermgr url           # link of the running service
+usermgr --help
+```
+
+## Safety
+
+Root access through a web page deserves care, so the defaults are strict:
+
+- **It listens only on this machine** (`127.0.0.1`). Reach it with an SSH tunnel, so the connection is encrypted and needs your SSH login.
+- **Every request needs the secret key** from the link. The key is never stored in the page address after loading, and it changes every time `usermgr` starts, unless it runs as a service or with `--token-file`.
+- **It won't hand out root.** It never changes `root` or system accounts (UID below 1000), unless started with `--allow-system`.
+- **It won't lock you out.** It refuses to lock, delete or remove admin rights from the account that started it (or the one given with `--protect`).
+- **It runs nothing as root inside a user's home folder.** SSH key files are written as that user, so a planted symlink can't trick it into overwriting system files.
+- **It's hardened against malicious names.** Names and comments users can set themselves (like their full name) are escaped, and a strict Content Security Policy blocks injected scripts.
+- **Without root**, or with `--read-only`, the page is view-only.
+- **HTTP on the network is refused.** Serving on a network address needs HTTPS (`--cert`/`--key`) or an explicit `--allow-http`.
+
+## Options
+
+```
+sudo usermgr [serve] [options]
+  --port N            port (default 8787; 0 = any free port)
+  --host ADDR         address to listen on (default 127.0.0.1)
+  --open              open the page in a browser
+  --read-only         view only
+  --allow-system      also allow changing system accounts
+  --protect USER      never lock/delete/demote this account (default: whoever ran sudo)
+  --token-file FILE   keep the key in a file so the link survives restarts
+  --cert C --key K    serve HTTPS (needed for --host 0.0.0.0, unless --allow-http)
+```
+
+Files it uses:
+- `/var/log/usermgr.log`: the history.
+- `/var/lib/usermgr/state.json`: remembers expiry dates while accounts are locked.
+- `/var/backups/usermgr/`: home-folder copies made when deleting.
+
+You can move them with the `USERMGR_LOG`, `USERMGR_STATE` and `USERMGR_BACKUPS` environment variables.
+
+## Install options
+
+```bash
+sudo bash install.sh                    # from a clone; installs to /usr/local/bin
+bash install.sh                         # without sudo: installs to ~/.local/bin (view-only unless run with sudo)
+sudo bash install.sh --service --port 9000
+sudo bash install.sh --uninstall        # removes the command and the service, keeps the log and backups
+```
+
+## Requirements
+
+- Linux with Python 3.8 or newer.
+- The standard `useradd`/`usermod`/`chpasswd`/`gpasswd` tools, which are already installed on Debian, Ubuntu, RHEL, Rocky, Fedora, openSUSE, Arch and others.
+- systemd only for `--service`.
+
+## Tests
+
+```bash
+tests/run.sh            # safe: changes nothing on your machine
+REAL=1 tests/run.sh     # also creates, changes and deletes a throwaway user (needs root or passwordless sudo)
+```
+
+GitHub Actions runs both on every push, on Python 3.8 and 3.12.
+
+## Related
+
+[Linux-Tools](https://github.com/JODE-HRK/Linux-Tools) has more small tools for shared Linux servers: run programs at boot or on a schedule, see who is using the GPUs, get a phone notification when a job finishes, and more.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
